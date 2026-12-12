@@ -93,6 +93,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
 
         tl_config = config.transformer_layer_config
         self.backbone = self._make_backbone(config)
+        self.backbone.thunderkv_v1 = config.thunderkv_v1
         self.sliding_window = getattr(tl_config, "sliding_window", None)
         sliding_layers = self.backbone.sliding_window_indices
         self.uses_sliding_window_attn = bool(sliding_layers)
@@ -297,6 +298,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "mask_token_id": kwargs.get("mask_token_id"),
             "sliding_window_non_causal": sliding_window_non_causal,
             "sample_from_anchor": sample_from_anchor,
+            "thunderkv_v1": bool(kwargs.get("thunderkv_v1")),
             "speculators_config": SpeculatorsConfig(
                 algorithm=algorithm,
                 proposal_methods=[

@@ -24,6 +24,11 @@ class DFlashSpeculatorConfig(SpeculatorModelConfig):
     """
 
     speculators_model_type: Literal["dflash"] = "dflash"
+    thunderkv_v1: bool = Field(
+        default=False,
+        description="Share history K/V within adjacent draft layer pairs. "
+        "Each layer retains independent block K/V.",
+    )
     architectures: list[str] = Field(
         default_factory=lambda: ["DFlashSpeculator"],
         description="Model architectures that can load these weights",

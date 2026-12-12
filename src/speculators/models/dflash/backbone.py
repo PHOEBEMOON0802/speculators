@@ -24,6 +24,7 @@ class DFlashBackbone(nn.Module):
         **decoder_layer_kwargs: int,
     ) -> None:
         super().__init__()
+        self.thunderkv_v1 = False
         self.layers = nn.ModuleList(
             [
                 self.decoder_layer_class(
@@ -86,10 +87,20 @@ class DFlashBackbone(nn.Module):
         position_embeddings = self.rotary_emb(target_hidden, position_ids)
 
         hidden = token_embeddings
+        # Keep the pair's history in the autograd graph, local to this packed
+        # forward. The final layer of an odd-depth model needs no consumer.
+        context_kv = None
         for layer_idx, layer in enumerate(self.layers):
-            hidden = layer(
+            share = (
+                self.thunderkv_v1
+                and layer_idx % 2 == 0
+                and layer_idx + 1 < len(self.layers)
+            )
+            result = layer(
                 hidden_states=hidden,
                 target_hidden=fc_output,
+                context_kv=context_kv,
+                return_context_kv=share,
                 attention_mask=sliding_window_attn_mask
                 if layer_idx in self.sliding_window_indices
                 else full_attn_mask,
@@ -98,6 +109,10 @@ class DFlashBackbone(nn.Module):
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
+            if share:
+                hidden, context_kv = result
+            else:
+                hidden, context_kv = result, None
 
         return self.norm(hidden)
         # shape: [1, num_blocks * block_size, hidden_size]

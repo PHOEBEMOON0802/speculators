@@ -68,6 +68,7 @@ _NEW_OR_VERIFIER_OWNED_PREFIXES = (
 _DFLASH2_ONLY_MARKERS = ("attention_conv.", "mlp_conv.", "candidate_selector.")
 
 _SHARED_CONFIG_FIELDS = (
+    "thunderkv_v1",
     "transformer_layer_config",
     "draft_vocab_size",
     "block_size",

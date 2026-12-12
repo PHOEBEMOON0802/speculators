@@ -109,4 +109,6 @@ class DMTPSpeculatorConfig(DFlashSpeculatorConfig):
         """
         config_dict = super().to_dict()
         config_dict["dflash_config"] = self.dual_anchor_contract()
+        if self.thunderkv_v1:
+            config_dict["dflash_config"]["thunderkv_v1"] = True
         return config_dict

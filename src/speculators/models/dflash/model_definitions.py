@@ -17,6 +17,8 @@ from typing_extensions import Unpack
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+ContextKV = tuple[torch.Tensor, torch.Tensor]
+
 
 # Local copy of rotate_half to avoid dependency on internal transformers functions
 def _rotate_half(x):
@@ -24,6 +26,13 @@ def _rotate_half(x):
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2 :]
     return torch.cat((-x2, x1), dim=-1)
+
+
+def _rotate(x, cos, sin):
+    width = cos.size(-1)
+    head, tail = x.split([width, x.size(-1) - width], dim=-1)
+    rotated = (head * cos) + (_rotate_half(head) * sin)
+    return torch.cat((rotated, tail), dim=-1) if tail.size(-1) else rotated
 
 
 def apply_rotary_pos_emb(
@@ -38,15 +47,8 @@ def apply_rotary_pos_emb(
 
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
-    rotary_dim = cos.size(-1)
-    q, q_tail = q.split([rotary_dim, q.size(-1) - rotary_dim], dim=-1)
-    k, k_tail = k.split([rotary_dim, k.size(-1) - rotary_dim], dim=-1)
     q_len = q.size(-2)
-    q_embed = (q * cos[..., -q_len:, :]) + (_rotate_half(q) * sin[..., -q_len:, :])
-    k_embed = (k * cos) + (_rotate_half(k) * sin)
-    if q_tail.size(-1) == 0:
-        return q_embed, k_embed
-    return torch.cat((q_embed, q_tail), dim=-1), torch.cat((k_embed, k_tail), dim=-1)
+    return _rotate(q, cos[..., -q_len:, :], sin[..., -q_len:, :]), _rotate(k, cos, sin)
 
 
 class Qwen3DFlashAttention(nn.Module):
@@ -99,6 +101,20 @@ class Qwen3DFlashAttention(nn.Module):
             else None
         )
 
+    def project_context(
+        self,
+        target_hidden: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    ) -> ContextKV:
+        """Build the pair's history using the producer's K norm and position space."""
+        shape = (*target_hidden.shape[:2], -1, self.head_dim)
+        k = self.k_norm(self.k_proj(target_hidden).view(shape)).transpose(1, 2)
+        v = self.v_proj(target_hidden).view(shape).transpose(1, 2)
+        cos, sin = position_embeddings
+        n = target_hidden.shape[1]
+        k = _rotate(k, cos[:, None, :n], sin[:, None, :n])
+        return k, v
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -107,6 +123,7 @@ class Qwen3DFlashAttention(nn.Module):
         attention_mask: torch.Tensor | None,
         past_key_values: Cache | None = None,
         cache_position: torch.LongTensor | None = None,
+        context_kv: ContextKV | None = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # Instead of computing the k and v matricies from the hidden states,
@@ -117,22 +134,26 @@ class Qwen3DFlashAttention(nn.Module):
         q = self.q_proj(hidden_states)
         q = q.view(bsz, q_len, -1, self.head_dim)
         q = self.q_norm(q).transpose(1, 2)
-        # This is the main difference from the usual attention mechanism.
-        k_ctx = self.k_proj(target_hidden)
-        k_noise = self.k_proj(hidden_states)
-        v_ctx = self.v_proj(target_hidden)
-        v_noise = self.v_proj(hidden_states)
-        k = torch.cat([k_ctx, k_noise], dim=1).view(
-            bsz, ctx_len + q_len, -1, self.head_dim
-        )
-        # note the length becomes context length + block size
-        v = torch.cat([v_ctx, v_noise], dim=1).view(
-            bsz, ctx_len + q_len, -1, self.head_dim
-        )
-        k = self.k_norm(k).transpose(1, 2)
-        v = v.transpose(1, 2)
         cos, sin = position_embeddings
-        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        if context_kv is None:
+            k = torch.cat(
+                [self.k_proj(target_hidden), self.k_proj(hidden_states)], dim=1
+            )
+            v = torch.cat(
+                [self.v_proj(target_hidden), self.v_proj(hidden_states)], dim=1
+            )
+            shape = (bsz, ctx_len + q_len, -1, self.head_dim)
+            k = self.k_norm(k.view(shape)).transpose(1, 2)
+            v = v.view(shape).transpose(1, 2)
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        else:
+            # Each layer owns its block, even when reading the same history.
+            shape = (bsz, q_len, -1, self.head_dim)
+            k = self.k_norm(self.k_proj(hidden_states).view(shape)).transpose(1, 2)
+            v = self.v_proj(hidden_states).view(shape).transpose(1, 2)
+            q, k = apply_rotary_pos_emb(q, k, cos[:, ctx_len:], sin[:, ctx_len:])
+            k = torch.cat((context_kv[0], k), dim=2)
+            v = torch.cat((context_kv[1], v), dim=2)
         if past_key_values is not None:
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
             k, v = past_key_values.update(k, v, self.layer_idx, cache_kwargs)
@@ -184,18 +205,23 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
         cache_position: torch.LongTensor | None = None,
         # necessary, but kept here for BC
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        context_kv: ContextKV | None = None,
+        return_context_kv: bool = False,
         **kwargs: Unpack[FlashAttentionKwargs],
-    ) -> torch.Tensor:
-        # The main difference between this method and the qwen 3 layer it is
-        # built from is that it
-        # passes the extra hidden states to the self attention from the verifier model.
-        # Note that target_hidden is not modified here.
+    ) -> torch.Tensor | tuple[torch.Tensor, ContextKV]:
         assert hidden_states is not None  # noqa: S101
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(
+        # Project inside the owning decoder layer so FSDP has unsharded its
+        # parameters and activation checkpointing can recompute this output.
+        if return_context_kv:
+            assert target_hidden is not None  # noqa: S101
+            assert position_embeddings is not None  # noqa: S101
+            context_kv = self.self_attn.project_context(
+                target_hidden, position_embeddings
+            )
+        output = self._forward_block(
             hidden_states=hidden_states,
             target_hidden=target_hidden,
+            context_kv=context_kv,
             attention_mask=attention_mask,
             position_ids=position_ids,
             past_key_values=past_key_value,
@@ -204,7 +230,17 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
             cache_position=cache_position,
             position_embeddings=position_embeddings,
             **kwargs,
-        )[0]
+        )
+        if return_context_kv and context_kv is not None:
+            return output, context_kv
+        return output
+
+    def _forward_block(
+        self, hidden_states: torch.Tensor, **attn_kwargs
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = self.self_attn(hidden_states=hidden_states, **attn_kwargs)[0]
         hidden_states = residual + hidden_states  # type: ignore[operator]
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)

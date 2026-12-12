@@ -10,6 +10,16 @@ DFlash is a speculative decoding method that uses a small diffusion-LLM draft mo
 
 The target model produces hidden states (fused target context features) and decode tokens from the input sequence. These are combined with mask token embeddings and fed through a stack of draft layers, each consisting of bidirectional attention (with KV cache) and an MLP. The draft layers process context features and mask tokens together in a single forward pass. The output is projected through the target LM head to produce vocabulary logits for speculative decoding.
 
+### ThunderKV V1 (training)
+
+Pass `--thunderkv-v1` to train DFlash, DFlash2, DSpark, DMTP or DMTP2 with shared context K/V. Each adjacent pair uses the first layer's history projection, key normalization and rotary positions. A six-layer draft reads history from layers `[0, 0, 2, 2, 4, 4]`. An unpaired final layer keeps its own history. Every layer still computes its own queries and draft-block K/V with its original parameters and attention mask.
+
+For a warm start, add `--from-pretrained /path/to/speculators/draft --thunderkv-v1` to the matching training recipe and choose a fresh `--save-path`. Keep the verifier, auxiliary features and vocabulary mapping compatible with the checkpoint. Convert external drafts to Speculators format first. A directory containing only a config initializes fresh weights.
+
+Omitting the flag preserves the saved `thunderkv_v1` setting. Older checkpoints and new models default to independent history. Use `--no-thunderkv-v1` to explicitly disable sharing. Keep the same setting when resuming optimizer state. Switching modes preserves parameter names and shapes but changes predictions, so fine-tune and evaluate again.
+
+Serving requires a runtime that honors `thunderkv_v1` and separates shared history from layer-local block writes. An older runtime can silently compute different logits. This training option alone does not reduce a serving engine's KV allocation.
+
 ### Anchor Point Mechanism
 
 1. **Select anchors:** Choose positions in the sequence

@@ -488,6 +488,11 @@ class LoggingArgs(_Group):
 class DFlashArgs(_Group):
     """Shared DFlash-family backbone knobs."""
 
+    thunderkv_v1: bool | None = Field(
+        default=None,
+        description="Share context K/V between consecutive pairs of draft layers. "
+        "Defaults to the saved setting for --from-pretrained, otherwise disabled.",
+    )
     causal_attention: bool | None = Field(
         default=None,
         description="Set causality for all DFlash-family draft layers when building "
@@ -877,6 +882,20 @@ class TrainConfig(BaseSettings):
             self.loss.loss_fn = _DEFAULT_LOSS_FN.get(self.speculator_type, "kl_div")
         if self.dflash.block_size is None:
             self.dflash.block_size = _DEFAULT_BLOCK_SIZE.get(self.speculator_type, 8)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_thunderkv(self) -> "TrainConfig":
+        if self.dflash.thunderkv_v1 and self.speculator_type not in {
+            "dflash",
+            "dflash2",
+            "dspark",
+            "dmtp",
+            "dmtp2",
+        }:
+            raise ValueError(
+                "ThunderKV V1 supports dflash, dflash2, dspark, dmtp and dmtp2."
+            )
         return self
 
     @model_validator(mode="after")
