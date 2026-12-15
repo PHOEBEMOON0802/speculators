@@ -148,6 +148,11 @@ class MTPFirstTokenMixin:
             raise ValueError(f"Verifier MTP weights are missing keys for: {not_loaded}")
         model._apply_mtp_grad_policy()  # noqa: SLF001
 
+    def _native_mtp_inputs(
+        self, hidden: torch.Tensor, rotary_positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return hidden, rotary_positions
+
     def _compute_mtp_hidden(
         self,
         input_ids: torch.Tensor,  # [1, total_seq_len]
@@ -175,6 +180,7 @@ class MTPFirstTokenMixin:
             step_pos_ids, rotary_pos_ids = _prepare_mtp_position_ids(
                 position_ids, valid_len, mtp_config.model_type
             )
+            hidden, rotary_pos_ids = self._native_mtp_inputs(hidden, rotary_pos_ids)
             causal_mask = create_causal_mask(
                 config=mtp_config,
                 inputs_embeds=hidden,

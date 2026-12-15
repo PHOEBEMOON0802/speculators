@@ -31,6 +31,7 @@ _VERIFIER_KEYS = {
     "verifier_lm_head.weight",
     "verifier_norm.weight",
 }
+_LINEAR_BLOCK_SIZE = 8
 _DFLASH2_FIELDS = (
     "conv_kernel_size",
     "conv_group_size",
@@ -54,23 +55,46 @@ def _draft_fields(reference: dict) -> dict:
         )
     if not 0 <= dc["mask_token_id"] < reference["vocab_size"]:
         raise ValueError("mask_token_id must index the verifier embedding")
-    if (
+    linear = reference["architectures"] == ["DFlash2T1LowRankResidualDraftModel"]
+    if linear:
+        # iter3634 omits conv_base_kernel_identity_folded. Its base kernel
+        # already includes the identity tap, like the public DFlash2 source.
+        if (
+            dc.get("mtp_t1_residual_type") != "low_rank_linear"
+            or dc.get("mtp_prefix_activation") != "none"
+            or dc.get("mtp_t1_input_slot") != 1
+            or dc.get("mtp_prefix_injection") != "add_to_t1_input_embedding"
+            or dc.get("mtp_proposal_token_count") != 1
+            or dc.get("dflash_proposal_token_count") != block - 2
+            or dc.get("context_kv_boundary") != "strictly_before_anchor"
+            or block != _LINEAR_BLOCK_SIZE
+            or reference.get("is_causal") is not False
+            or dc.get("causal")
+            or dc.get("block_attention", "bidirectional") != "bidirectional"
+            or dc.get("training_T1_source") != "ground_truth"
+        ):
+            raise ValueError("Expected the bidirectional low-rank linear T1 layout")
+    elif (
         reference["architectures"] != ["DFlash2T1ResidualDraftModel"]
-        or reference["model_type"] != "qwen3"
+        or dc.get("mtp_t1_residual_type") is not None
+        or dc.get("mtp_prefix_activation", "silu") != "silu"
+    ):
+        raise ValueError("Unsupported DMTP T1 residual architecture or activation")
+    if (
+        reference["model_type"] != "qwen3"
         or dc["block_size"] != block
         or dc["input_layout"] != ["A", "T1"] + ["MASK"] * (block - 2)
         or not dc["mtp_hidden_only"]
         or not dc["mtp_t1_residual"]
-        or dc.get("mtp_t1_residual_type") is not None
         or not reference["hidden_norm_zero_centered_gamma"]
         or dc["mtp_prefix_eps"] != reference["rms_norm_eps"]
         or dc.get("legacy_double_mlp_norm")
         or dc["draft_layer_context_windows"]
         != [dc["swa_window_size"]] * reference["num_hidden_layers"]
-        or not dc["conv_base_kernel_identity_folded"]
+        or not dc.get("conv_base_kernel_identity_folded", linear)
     ):
         raise ValueError(
-            "Expected the dense Qwen3 dual-anchor RMS/SiLU residual checkpoint layout"
+            "Expected the dense Qwen3 dual-anchor residual checkpoint layout"
         )
     decoder = Qwen3Config.from_dict(
         {
@@ -93,6 +117,8 @@ def _draft_fields(reference: dict) -> dict:
         mask_token_id=dc["mask_token_id"],
         aux_hidden_state_layer_ids=[i + 1 for i in layer_ids],
         mtp_prefix_rank=dc["mtp_prefix_rank"],
+        mtp_prefix_activation="none" if linear else "silu",
+        mtp_input_mode="vllm" if linear else "legacy",
         draft_context_window=dc["swa_window_size"],
         **{key: dc[key] for key in _DFLASH2_FIELDS},
     )
@@ -460,7 +486,7 @@ def main() -> None:
             "--reference",
             type=Path,
             required=True,
-            help="Local dense RMS/SiLU DMTP draft or config-only directory",
+            help="Local SiLU or linear DMTP draft or config-only directory",
         )
         command.add_argument(
             "--output", type=Path, required=True, help="New output directory"

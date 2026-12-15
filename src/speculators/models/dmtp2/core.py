@@ -42,8 +42,8 @@ class DMTP2DraftModel(MTPFirstTokenMixin, DFlash2DraftModel):
         self._validate_dmtp_config(config)
         super().__init__(config=config)
         if config.draft_context_window is not None:
-            # The context window ends at the anchor for every slot. The block
-            # itself remains bidirectional, including its earliest query.
+            # Honor the exported per-query window even for drafts whose
+            # top-level layer_types still declare full attention.
             self.sliding_window = config.draft_context_window
             self.backbone.sliding_window_indices = list(range(len(self.layers)))
             self.uses_sliding_window_attn = True
@@ -78,12 +78,25 @@ class DMTP2DraftModel(MTPFirstTokenMixin, DFlash2DraftModel):
             )
         self._init_mtp_first_token(config)
 
+    def _native_mtp_inputs(
+        self, hidden: torch.Tensor, rotary_positions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if getattr(self.config, "mtp_input_mode", "legacy") == "vllm":
+            # The connector saves pre-norm features. Rebuild the target output
+            # only for native MTP. Row i consumes token i+1, while causal and
+            # document boundaries stay at row i.
+            return self.verifier_norm(hidden), rotary_positions + 1
+        return super()._native_mtp_inputs(hidden, rotary_positions)
+
     def _make_t1_fusion(self, config):
         if config.mtp_prefix_rank is None:
             return super()._make_t1_fusion(config)
         decoder = config.transformer_layer_config
         return MTPHiddenResidual(
-            decoder.hidden_size, config.mtp_prefix_rank, decoder.rms_norm_eps
+            decoder.hidden_size,
+            config.mtp_prefix_rank,
+            decoder.rms_norm_eps,
+            activation=config.mtp_prefix_activation,
         )
 
     @classmethod

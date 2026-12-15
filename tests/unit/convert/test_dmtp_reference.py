@@ -118,17 +118,41 @@ def reference_and_verifier(tmp_path):
     return ref, verifier
 
 
-@pytest.mark.parametrize("kind", ["scratch", "dflash", "dflash2", "external_dflash2"])
+@pytest.mark.parametrize(
+    "kind", ["scratch", "dflash", "dflash2", "external_dflash2", "linear_dflash2"]
+)
 def test_initialize_train_and_export(tmp_path, reference_and_verifier, kind):
     ref, verifier = reference_and_verifier
     checkpoint = tmp_path / "init"
+    if kind == "linear_dflash2":
+        recipe = json.loads((ref / "config.json").read_text())
+        recipe.update(
+            architectures=["DFlash2T1LowRankResidualDraftModel"],
+            is_causal=False,
+            block_size=8,
+        )
+        dc = recipe["dflash_config"]
+        del dc["conv_base_kernel_identity_folded"]
+        dc.update(
+            block_size=8,
+            input_layout=["A", "T1"] + ["MASK"] * 6,
+            mtp_prefix_activation="none",
+            mtp_t1_residual_type="low_rank_linear",
+            mtp_prefix_injection="add_to_t1_input_embedding",
+            mtp_t1_input_slot=1,
+            mtp_proposal_token_count=1,
+            dflash_proposal_token_count=6,
+            context_kv_boundary="strictly_before_anchor",
+            training_T1_source="ground_truth",
+        )
+        (ref / "config.json").write_text(json.dumps(recipe))
     source_dir = None
     if kind != "scratch":
         source = _make_dflash() if kind == "dflash" else _make_dflash2()
         source.config.aux_hidden_state_layer_ids = [1, 2]
         source_dir = str(tmp_path / "source")
         source.save_pretrained(source_dir)
-        if kind == "external_dflash2":
+        if kind in {"external_dflash2", "linear_dflash2"}:
             external = source.config.transformer_layer_config.to_dict()
             external.update(
                 architectures=["DFlash2DraftModel"],
@@ -146,6 +170,29 @@ def test_initialize_train_and_export(tmp_path, reference_and_verifier, kind):
     model = DMTP2DraftModel.from_pretrained(checkpoint, config=cfg).float().train()
     assert model.backbone.rotary_emb.inv_freq.numel() == 2
     assert model.fusion.up.weight.count_nonzero() == 0
+    if kind == "linear_dflash2":
+        assert cfg.mtp_input_mode == "vllm"
+        assert isinstance(model.fusion.activation, torch.nn.Identity)
+        hidden = torch.randn(1, 9, 16)
+        positions = torch.arange(9).unsqueeze(0)
+        inputs: dict[str, torch.Tensor] = {}
+
+        def capture_inputs(_module, args):
+            inputs["hidden"], inputs["positions"] = args[:2]
+
+        hook = model.mtp_rotary_emb.register_forward_pre_hook(capture_inputs)
+        model._compute_mtp_hidden(
+            torch.zeros_like(positions), hidden, positions, torch.tensor([2, 4])
+        )
+        hook.remove()
+        torch.testing.assert_close(
+            inputs["hidden"], model.verifier_norm(hidden[:, :-1])
+        )
+        torch.testing.assert_close(
+            inputs["positions"], (positions[:, :-1] + 1).expand(3, -1, -1)
+        )
+    else:
+        assert isinstance(model.fusion.activation, torch.nn.SiLU)
     if kind != "scratch":
         torch.testing.assert_close(
             model.backbone.fc.weight, source.backbone.fc.weight.bfloat16().float()

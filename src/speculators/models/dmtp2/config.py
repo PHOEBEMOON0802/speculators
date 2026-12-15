@@ -24,12 +24,16 @@ class DMTP2SpeculatorConfig(DMTPSpeculatorConfig, DFlash2SpeculatorConfig):
     mtp_prefix_rank: int | None = Field(
         default=None,
         ge=1,
-        description="Use the hidden-only RMS/SiLU T1 residual of the dense 27B draft.",
+        description="Use the hidden-only low-rank T1 residual.",
     )
+    mtp_prefix_activation: Literal["silu", "none"] = "silu"
+    # Pre-existing training checkpoints consume the last pre-norm state at i.
+    # vLLM #71185 consumes the final normalized state with RoPE position i+1.
+    mtp_input_mode: Literal["legacy", "vllm"] = "legacy"
     draft_context_window: int | None = Field(
         default=None,
         ge=1,
-        description="Uniform number of context tokens visible before each anchor.",
+        description="Query-relative sliding window for every draft layer.",
     )
     architectures: list[str] = Field(
         default_factory=lambda: ["DMTP2DraftModel"],
@@ -54,6 +58,13 @@ class DMTP2SpeculatorConfig(DMTPSpeculatorConfig, DFlash2SpeculatorConfig):
                 mtp_prefix_rank=self.mtp_prefix_rank,
                 mtp_prefix_eps=self.transformer_layer_config.rms_norm_eps,
             )
+            if self.mtp_prefix_activation == "none":
+                contract.update(
+                    mtp_t1_residual_type="low_rank_linear",
+                    mtp_prefix_activation="none",
+                    mtp_proposal_token_count=1,
+                    dflash_proposal_token_count=self.block_size - 2,
+                )
         contract.update(
             {
                 "selector": True,

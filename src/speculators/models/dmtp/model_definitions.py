@@ -29,11 +29,22 @@ __all__ = [
 class MTPHiddenResidual(nn.Module):
     """The 27B T1 adapter. Only the two bias-free projections are learned."""
 
-    def __init__(self, hidden_size: int, rank: int, eps: float) -> None:
+    def __init__(
+        self, hidden_size: int, rank: int, eps: float, activation: str = "silu"
+    ) -> None:
         super().__init__()
         self.eps = eps
         self.down = nn.Linear(hidden_size, rank, bias=False)
         self.up = nn.Linear(rank, hidden_size, bias=False)
+        self.activation: nn.Module
+        if activation == "none":
+            # Match Piggy12's iter3634 adapter. The initial residual is zero.
+            nn.init.normal_(self.down.weight, std=0.02)
+            self.activation = nn.Identity()
+        elif activation == "silu":
+            self.activation = nn.SiLU()
+        else:
+            raise ValueError(f"Unsupported T1 residual activation: {activation}")
         nn.init.zeros_(self.up.weight)
 
     def forward(self, token_embedding: torch.Tensor, mtp_hidden: torch.Tensor):
@@ -42,7 +53,7 @@ class MTPHiddenResidual(nn.Module):
             hidden.square().mean(dim=-1, keepdim=True) + self.eps
         )
         return token_embedding + self.up(
-            nn.functional.silu(self.down(hidden.to(mtp_hidden.dtype)))
+            self.activation(self.down(hidden.to(self.down.weight.dtype)))
         )
 
 

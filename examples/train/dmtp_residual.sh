@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
 # Run from the repository root in the speculators Linux training environment.
+# Linear Qwen3.8-27B recipe (Piggy12 iter3634). Only the reference config is
+# needed. Use the original DFlash2 weights as SOURCE, not the trained DMTP.
+# mkdir -p /data/dmtp38-reference
+# curl -fL https://huggingface.co/Piggy12/Qwen3.8-27B-DMTP/resolve/08b5b46dd6371caec248b784c269ea7786492ead/config.json \
+#     -o /data/dmtp38-reference/config.json
+# MODEL=/data/Qwen3.8-27B REFERENCE=/data/dmtp38-reference DATASET=/data/train.jsonl \
+#     RUN_DIR=/data/run38 SEQ_LENGTH=4096 bash examples/train/dmtp_residual.sh \
+#     warmstart /data/Qwen3.8-27B-DFlash2
+# Use a fresh cache. The five auxiliary layers and the final pre-norm state
+# are extracted together. Native MTP applies the target final norm once.
 set -euo pipefail
 
 model=${MODEL:?Set MODEL to the target checkpoint with native MTP weights}
