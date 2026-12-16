@@ -56,12 +56,13 @@ class DMTP2SpeculatorConfig(DMTPSpeculatorConfig, DFlash2SpeculatorConfig):
                 mtp_t1_residual=True,
                 mtp_hidden_only=True,
                 mtp_prefix_rank=self.mtp_prefix_rank,
+                mtp_input_mode=self.mtp_input_mode,
+                mtp_prefix_activation=self.mtp_prefix_activation,
                 mtp_prefix_eps=self.transformer_layer_config.rms_norm_eps,
             )
             if self.mtp_prefix_activation == "none":
                 contract.update(
                     mtp_t1_residual_type="low_rank_linear",
-                    mtp_prefix_activation="none",
                     mtp_proposal_token_count=1,
                     dflash_proposal_token_count=self.block_size - 2,
                 )

@@ -10,6 +10,10 @@
 #     warmstart /data/Qwen3.8-27B-DFlash2
 # Use a fresh cache. The five auxiliary layers and the final pre-norm state
 # are extracted together. Native MTP applies the target final norm once.
+# Both modes inherit the template unless overridden. For a controlled
+# post-norm + SiLU run, keep the same DFlash2 source and set
+# MTP_INPUT_MODE=vllm MTP_PREFIX_ACTIVATION=silu with a fresh RUN_DIR.
+# legacy uses pre-norm at i, vllm uses post-norm at i+1. none means linear.
 set -euo pipefail
 
 model=${MODEL:?Set MODEL to the target checkpoint with native MTP weights}
@@ -36,6 +40,8 @@ case "${1:-}" in
         ;;
     *) echo "Usage: $0 scratch | warmstart SOURCE [--allow-partial]" >&2; exit 2 ;;
 esac
+if [[ -n ${MTP_INPUT_MODE:-} ]]; then init_args+=(--mtp-input-mode "$MTP_INPUT_MODE"); fi
+if [[ -n ${MTP_PREFIX_ACTIVATION:-} ]]; then init_args+=(--mtp-prefix-activation "$MTP_PREFIX_ACTIVATION"); fi
 mkdir -p "$(dirname "$run")"
 mkdir "$run"
 run=$(cd "$run" && pwd)

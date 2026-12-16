@@ -56,6 +56,9 @@ def _draft_fields(reference: dict) -> dict:
     if not 0 <= dc["mask_token_id"] < reference["vocab_size"]:
         raise ValueError("mask_token_id must index the verifier embedding")
     linear = reference["architectures"] == ["DFlash2T1LowRankResidualDraftModel"]
+    mode = dc.get("mtp_input_mode", "vllm" if linear else "legacy")
+    if mode not in ("legacy", "vllm"):
+        raise ValueError(f"Invalid mtp_input_mode: {mode}")
     if linear:
         # iter3634 omits conv_base_kernel_identity_folded. Its base kernel
         # already includes the identity tap, like the public DFlash2 source.
@@ -118,10 +121,53 @@ def _draft_fields(reference: dict) -> dict:
         aux_hidden_state_layer_ids=[i + 1 for i in layer_ids],
         mtp_prefix_rank=dc["mtp_prefix_rank"],
         mtp_prefix_activation="none" if linear else "silu",
-        mtp_input_mode="vllm" if linear else "legacy",
+        mtp_input_mode=mode,
         draft_context_window=dc["swa_window_size"],
         **{key: dc[key] for key in _DFLASH2_FIELDS},
     )
+
+
+def _with_t1_options(
+    reference: dict,
+    mtp_input_mode: str | None,
+    mtp_prefix_activation: str | None,
+) -> dict:
+    """Keep the input convention of the source template across activation changes."""
+    fields = _draft_fields(reference)
+    mode = fields["mtp_input_mode"] if mtp_input_mode is None else mtp_input_mode
+    activation = (
+        fields["mtp_prefix_activation"]
+        if mtp_prefix_activation is None
+        else mtp_prefix_activation
+    )
+    if (
+        mode == fields["mtp_input_mode"]
+        and activation == fields["mtp_prefix_activation"]
+    ):
+        return reference
+    dc = dict(
+        reference["dflash_config"],
+        mtp_input_mode=mode,
+        mtp_prefix_activation=activation,
+    )
+    result = dict(reference, dflash_config=dc)
+    if activation != fields["mtp_prefix_activation"]:
+        # Both architectures use identical down/up tensors. Keep the folded
+        # convolution convention explicit even if the linear template omitted it.
+        dc.setdefault("conv_base_kernel_identity_folded", True)
+        if activation == "none":
+            result["architectures"] = ["DFlash2T1LowRankResidualDraftModel"]
+            dc.update(
+                mtp_t1_residual_type="low_rank_linear",
+                mtp_injection_mode="t1_low_rank_linear_residual",
+            )
+        elif activation == "silu":
+            result["architectures"] = ["DFlash2T1ResidualDraftModel"]
+            dc.pop("mtp_t1_residual_type", None)
+            dc.pop("mtp_injection_mode", None)
+        else:
+            raise ValueError(f"Invalid mtp_prefix_activation: {activation}")
+    return result
 
 
 def adapt_reference(
@@ -325,8 +371,13 @@ def initialize(
     source: str | None,
     allow_partial: bool,
     seed: int,
+    *,
+    mtp_input_mode: str | None = None,
+    mtp_prefix_activation: str | None = None,
 ) -> None:
-    ref = load_checkpoint_config(reference)
+    ref = _with_t1_options(
+        load_checkpoint_config(reference), mtp_input_mode, mtp_prefix_activation
+    )
     fields = _draft_fields(ref)
     mtp = get_verifier_config(verifier)
     if (mtp.hidden_size, mtp.vocab_size, mtp.num_hidden_layers) != (
@@ -397,9 +448,11 @@ def _expected_export_shapes(reference: Path, cfg: DMTP2SpeculatorConfig) -> dict
 
 
 def export(reference: Path, checkpoint: Path, output: Path) -> None:
-    ref = load_checkpoint_config(reference)
-    fields = _draft_fields(ref)
+    template = load_checkpoint_config(reference)
     cfg = DMTP2SpeculatorConfig.from_pretrained(checkpoint)
+    # The checkpoint owns T1 semantics. All other geometry still has to match.
+    ref = _with_t1_options(template, cfg.mtp_input_mode, cfg.mtp_prefix_activation)
+    fields = _draft_fields(ref)
     expected_decoder = fields.pop("transformer_layer_config")
     for key in (
         "hidden_size",
@@ -451,7 +504,12 @@ def export(reference: Path, checkpoint: Path, output: Path) -> None:
             raise ValueError(f"Wrong export shape for {key}: {tuple(tensor.shape)}")
         weights[key] = tensor.to(torch.bfloat16).contiguous()
     save_file(weights, output / "model.safetensors", metadata={"format": "pt"})
-    shutil.copyfile(reference / "config.json", output / "config.json")
+    if ref is template:
+        shutil.copyfile(reference / "config.json", output / "config.json")
+    else:
+        (output / "config.json").write_text(
+            json.dumps(ref, indent=2) + "\n", encoding="utf-8"
+        )
 
 
 def main() -> None:
@@ -479,6 +537,16 @@ def main() -> None:
         help="Keep compatible tensors when source geometry differs",
     )
     init.add_argument("--seed", type=int, default=42)
+    init.add_argument(
+        "--mtp-input-mode",
+        choices=("legacy", "vllm"),
+        help="Native input. legacy uses pre-norm at i, vllm uses post-norm at i+1.",
+    )
+    init.add_argument(
+        "--mtp-prefix-activation",
+        choices=("silu", "none"),
+        help="Residual activation after down projection. Defaults to the reference.",
+    )
     emit = commands.add_parser("export")
     emit.add_argument("--checkpoint", type=Path, required=True)
     for command in (adapt, init, emit):
@@ -515,6 +583,8 @@ def main() -> None:
                 args.source,
                 args.allow_partial,
                 args.seed,
+                mtp_input_mode=args.mtp_input_mode,
+                mtp_prefix_activation=args.mtp_prefix_activation,
             )
         else:
             export(args.reference, args.checkpoint, staging)

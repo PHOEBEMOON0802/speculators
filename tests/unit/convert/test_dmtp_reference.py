@@ -8,6 +8,7 @@ from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
 from speculators.convert.dmtp.reference import (
+    _draft_fields,
     adapt_reference,
     export,
     initialize,
@@ -119,12 +120,22 @@ def reference_and_verifier(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "kind", ["scratch", "dflash", "dflash2", "external_dflash2", "linear_dflash2"]
+    "kind",
+    [
+        "scratch",
+        "dflash",
+        "dflash2",
+        "external_dflash2",
+        "linear_dflash2",
+        "postnorm_silu",
+        "legacy_linear",
+    ],
 )
 def test_initialize_train_and_export(tmp_path, reference_and_verifier, kind):
     ref, verifier = reference_and_verifier
     checkpoint = tmp_path / "init"
-    if kind == "linear_dflash2":
+    linear_template = kind in {"linear_dflash2", "postnorm_silu", "legacy_linear"}
+    if linear_template:
         recipe = json.loads((ref / "config.json").read_text())
         recipe.update(
             architectures=["DFlash2T1LowRankResidualDraftModel"],
@@ -152,7 +163,7 @@ def test_initialize_train_and_export(tmp_path, reference_and_verifier, kind):
         source.config.aux_hidden_state_layer_ids = [1, 2]
         source_dir = str(tmp_path / "source")
         source.save_pretrained(source_dir)
-        if kind in {"external_dflash2", "linear_dflash2"}:
+        if kind == "external_dflash2" or linear_template:
             external = source.config.transformer_layer_config.to_dict()
             external.update(
                 architectures=["DFlash2DraftModel"],
@@ -164,15 +175,30 @@ def test_initialize_train_and_export(tmp_path, reference_and_verifier, kind):
                 },
             )
             (tmp_path / "source" / "config.json").write_text(json.dumps(external))
-    initialize(ref, str(verifier), checkpoint, source_dir, allow_partial=False, seed=7)
+    original = (ref / "config.json").read_bytes()
+    initialize(
+        ref,
+        str(verifier),
+        checkpoint,
+        source_dir,
+        allow_partial=False,
+        seed=7,
+        mtp_input_mode="legacy" if kind == "legacy_linear" else None,
+        mtp_prefix_activation="silu" if kind == "postnorm_silu" else None,
+    )
     cfg = DMTP2SpeculatorConfig.from_pretrained(checkpoint)
     cfg.transformer_layer_config._attn_implementation = "eager"
     model = DMTP2DraftModel.from_pretrained(checkpoint, config=cfg).float().train()
     assert model.backbone.rotary_emb.inv_freq.numel() == 2
     assert model.fusion.up.weight.count_nonzero() == 0
-    if kind == "linear_dflash2":
-        assert cfg.mtp_input_mode == "vllm"
-        assert isinstance(model.fusion.activation, torch.nn.Identity)
+    linear = kind in {"linear_dflash2", "legacy_linear"}
+    postnorm = kind in {"linear_dflash2", "postnorm_silu"}
+    assert cfg.mtp_input_mode == ("vllm" if postnorm else "legacy")
+    assert isinstance(
+        model.fusion.activation, torch.nn.Identity if linear else torch.nn.SiLU
+    )
+    assert cfg.dual_anchor_contract()["mtp_input_mode"] == cfg.mtp_input_mode
+    if postnorm:
         hidden = torch.randn(1, 9, 16)
         positions = torch.arange(9).unsqueeze(0)
         inputs: dict[str, torch.Tensor] = {}
@@ -191,8 +217,6 @@ def test_initialize_train_and_export(tmp_path, reference_and_verifier, kind):
         torch.testing.assert_close(
             inputs["positions"], (positions[:, :-1] + 1).expand(3, -1, -1)
         )
-    else:
-        assert isinstance(model.fusion.activation, torch.nn.SiLU)
     if kind != "scratch":
         torch.testing.assert_close(
             model.backbone.fc.weight, source.backbone.fc.weight.bfloat16().float()
@@ -238,7 +262,19 @@ def test_initialize_train_and_export(tmp_path, reference_and_verifier, kind):
     for key, value in saved.items():
         param = params[key.replace("mtp_prefix_conditioner.", "fusion.")]
         torch.testing.assert_close(value, param.bfloat16())
-    assert (output / "config.json").read_bytes() == (ref / "config.json").read_bytes()
+    assert (ref / "config.json").read_bytes() == original
+    if kind in {"postnorm_silu", "legacy_linear"}:
+        exported = json.loads((output / "config.json").read_bytes())
+        dc = exported["dflash_config"]
+        assert _draft_fields(exported)["mtp_input_mode"] == cfg.mtp_input_mode
+        with pytest.raises(ValueError, match="mtp_input_mode"):
+            _draft_fields(dict(exported, dflash_config=dict(dc, mtp_input_mode="bad")))
+        assert dc["mtp_input_mode"] == cfg.mtp_input_mode
+        assert dc["mtp_prefix_activation"] == cfg.mtp_prefix_activation
+        assert ("LowRank" in exported["architectures"][0]) == linear
+        assert ("mtp_t1_residual_type" in dc) == linear
+    else:
+        assert (output / "config.json").read_bytes() == original
 
 
 @pytest.mark.parametrize("kind", ["scratch", "dflash", "dflash2"])
