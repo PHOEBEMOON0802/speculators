@@ -556,6 +556,18 @@ class DFlash2Args(_Group):
 class DMTPArgs(_Group):
     """D-MTP / D-MTP2 first-token knobs (v1.5 joint MTP training)."""
 
+    dmtp_pos1_unary_weight: float = Field(
+        default=1.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="D-MTP2 unary loss multiplier at slot 2, applied after decay.",
+    )
+    dmtp_pos1_selector_weight: float = Field(
+        default=1.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="D-MTP2 selector CE multiplier at slot 2, applied after decay.",
+    )
     dmtp_train_mtp: bool | None = Field(
         default=None,
         description="D-MTP(2) v1.5 joint training: unfreeze the MTP block and "
@@ -877,6 +889,15 @@ class TrainConfig(BaseSettings):
             self.loss.loss_fn = _DEFAULT_LOSS_FN.get(self.speculator_type, "kl_div")
         if self.dflash.block_size is None:
             self.dflash.block_size = _DEFAULT_BLOCK_SIZE.get(self.speculator_type, 8)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_dmtp_pos1_weights(self) -> "TrainConfig":
+        if self.speculator_type != "dmtp2" and (
+            self.dmtp.dmtp_pos1_unary_weight != 1.0
+            or self.dmtp.dmtp_pos1_selector_weight != 1.0
+        ):
+            raise ValueError("DMTP pos1 weights require --speculator-type=dmtp2")
         return self
 
     @model_validator(mode="after")

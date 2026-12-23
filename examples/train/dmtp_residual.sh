@@ -14,6 +14,10 @@
 # post-norm + SiLU run, keep the same DFlash2 source and set
 # MTP_INPUT_MODE=vllm MTP_PREFIX_ACTIVATION=silu with a fresh RUN_DIR.
 # legacy uses pre-norm at i, vllm uses post-norm at i+1. none means linear.
+# To emphasize the first continuation after T1 (block slot 2), try
+# LOSS_FN=nla DMTP_POS1_UNARY_WEIGHT=1.5 DMTP_POS1_SELECTOR_WEIGHT=2.0.
+# Both multipliers default to 1.0. Compare pos1_selected_acc and
+# pos1_selector_net_gain on held-out prompts, not loss across weight settings.
 set -euo pipefail
 
 model=${MODEL:?Set MODEL to the target checkpoint with native MTP weights}
@@ -104,6 +108,9 @@ CUDA_VISIBLE_DEVICES="$train_gpus" torchrun --standalone --nproc-per-node "${#tr
     --data-path "$run/data" --hidden-states-path "$run/hidden_states" \
     --vllm-endpoint "$endpoint/v1" --on-missing generate "${sharding[@]}" \
     --total-seq-len "$seq_length" --max-anchors "$anchors" --epochs "$epochs" \
-    --optimizer adamw --lr "${LR:-3e-4}" --loss-fn ce --save-path "$run/checkpoints"
+    --optimizer adamw --lr "${LR:-3e-4}" --loss-fn "${LOSS_FN:-ce}" \
+    --dmtp-pos1-unary-weight "${DMTP_POS1_UNARY_WEIGHT:-1.0}" \
+    --dmtp-pos1-selector-weight "${DMTP_POS1_SELECTOR_WEIGHT:-1.0}" \
+    --save-path "$run/checkpoints"
 python -m "$converter" export --reference "$reference" \
     --checkpoint "$run/checkpoints/$((epochs - 1))" --output "$run/draft"

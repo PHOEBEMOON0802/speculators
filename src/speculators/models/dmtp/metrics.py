@@ -8,7 +8,6 @@ DFlash continuation conditioned on T1; reusing the DFlash metrics with a
 zeroed slot-1 mask would instead zero every block's accepted run.
 """
 
-from functools import partial
 from typing import Any
 
 import torch
@@ -16,11 +15,10 @@ import torch
 from speculators.losses import (
     LossConfig,
     compound_loss,
-    dflash_loss_decay,
-    dpace_loss_decay,
     kl_div_loss,
 )
 from speculators.losses.eager import neg_log_acceptance_loss as _eager_logtv
+from speculators.models.dflash.utils import block_positions_and_loss_decay
 from speculators.models.metrics import compute_greedy_block_metrics
 
 _DEFAULT_LOSS_CONFIG: LossConfig = {"kl_div": (kl_div_loss, 1.0)}
@@ -80,6 +78,7 @@ def compute_metrics(
     t1_targets: torch.Tensor | None = None,  # [1, num_anchors, draft_vocab_size]
     t1_mask: torch.Tensor | None = None,  # [1, num_anchors]
     t1_loss_alpha: float = 1.0,
+    first_pred_weight: float = 1.0,
 ) -> tuple[torch.Tensor, dict]:
     """Compute D-MTP training loss and DFlash-continuation metrics.
 
@@ -90,28 +89,16 @@ def compute_metrics(
     """
     if loss_config is None:
         loss_config = _DEFAULT_LOSS_CONFIG
-    seq_len = logits.shape[1]
-    pos_idx = torch.arange(seq_len, device=logits.device) % block_size
-    pos_idx = pos_idx.unsqueeze(0)  # shape: [1, T]
-
-    if per_position_loss_weight == "dpace":
-        decay_fn = partial(
-            dpace_loss_decay,
-            loss_mask=loss_mask,
-            block_size=block_size,
-            dpace_alpha=dpace_alpha,
-        )
-    else:
-        # DFlash decay re-based at the D-MTP layout's first prediction slot:
-        # weight 0 at slots 0 (anchor) and 1 (T1), weight 1 at T2, decaying
-        # after -- matching the official SpecForge weighting where the first
-        # trained position carries weight 1.
-        decay_fn = partial(
-            dflash_loss_decay,
-            gamma=gamma,
-            sample_from_anchor=False,
-            first_pred_slot=_FIRST_DRAFT_SLOT,
-        )
+    pos_idx, decay_fn = block_positions_and_loss_decay(
+        loss_mask,
+        block_size,
+        gamma=gamma,
+        per_position_loss_weight=per_position_loss_weight,
+        dpace_alpha=dpace_alpha,
+        sample_from_anchor=False,
+        first_pred_slot=_FIRST_DRAFT_SLOT,
+        first_pred_weight=first_pred_weight,
+    )
 
     token_labels = targets.ndim == logits.ndim - 1
     if token_labels:

@@ -41,6 +41,8 @@ def compute_metrics(
     loss_config: LossConfig | None = None,
     gamma: float = 4.0,
     selector_loss_alpha: float = 1.0,
+    dmtp_pos1_unary_weight: float = 1.0,
+    dmtp_pos1_selector_weight: float = 1.0,
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
     selector_miss_policy: str = "strict",
@@ -76,6 +78,7 @@ def compute_metrics(
         t1_targets=t1_targets,
         t1_mask=t1_mask,
         t1_loss_alpha=t1_loss_alpha,
+        first_pred_weight=dmtp_pos1_unary_weight,
     )
 
     selector_valid_mask = contains_target if selector_miss_policy == "strict" else None
@@ -90,6 +93,7 @@ def compute_metrics(
         sample_from_anchor=False,
         selector_valid_mask=selector_valid_mask,
         first_pred_slot=_FIRST_DRAFT_SLOT,
+        first_pred_weight=dmtp_pos1_selector_weight,
     )
     loss = unary_loss + selector_loss_alpha * selector_loss
 
@@ -154,6 +158,25 @@ def compute_metrics(
         # set: selector training must not make injected gold tokens appear
         # available at inference.
         selector_correct = teacher_forced_ids.eq(target_ids) & contains_target
+        # Report the first continuation separately. The selector cannot
+        # recover a top-K miss, even when training inserts the gold token.
+        pos1 = slice(_FIRST_DRAFT_SLOT, None, block_size)
+        pos1_valid = valid[:, pos1]
+        pos1_hit = contains_target[:, pos1] & pos1_valid
+        pos1_selected = selector_correct[:, pos1] & pos1_valid
+        count = metrics[f"position_{_FIRST_DRAFT_SLOT}_acc_total"]
+        hits = pos1_hit.sum(dtype=torch.float32)
+        selected = pos1_selected.sum(dtype=torch.float32)
+        unary = metrics[f"position_{_FIRST_DRAFT_SLOT}_acc_sum"]
+        for name, numerator, denominator in (
+            ("pos1_unary_top1", unary, count),
+            (f"pos1_recall_at_{top_k}", hits, count),
+            ("pos1_selector_acc_on_hit", selected, hits),
+            ("pos1_selected_acc", selected, count),
+            ("pos1_selector_net_gain", selected - unary, count),
+        ):
+            metrics[f"{name}_sum"] = numerator.clone()
+            metrics[f"{name}_total"] = denominator.clone()
         path_metrics = compute_greedy_block_metrics(
             selector_correct,
             loss_mask,

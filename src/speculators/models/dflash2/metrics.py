@@ -101,6 +101,7 @@ def compute_selector_loss(
     sample_from_anchor: bool = False,
     selector_valid_mask: torch.Tensor | None = None,
     first_pred_slot: int = 1,
+    first_pred_weight: float = 1.0,
 ) -> torch.Tensor:
     """Compute selector CE, optionally excluding positions with a top-K miss.
 
@@ -115,6 +116,7 @@ def compute_selector_loss(
         dpace_alpha=dpace_alpha,
         sample_from_anchor=sample_from_anchor,
         first_pred_slot=first_pred_slot,
+        first_pred_weight=first_pred_weight,
     )
 
     return _compute_weighted_selector_loss(

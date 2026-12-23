@@ -138,6 +138,8 @@ class DMTP2DraftModel(MTPFirstTokenMixin, DFlash2DraftModel):
             ),
             "dpace_alpha": kwargs.get("dpace_alpha", 0.5),
             "selector_loss_alpha": kwargs.get("selector_loss_alpha", 1.0),
+            "dmtp_pos1_unary_weight": kwargs.get("dmtp_pos1_unary_weight", 1.0),
+            "dmtp_pos1_selector_weight": kwargs.get("dmtp_pos1_selector_weight", 1.0),
             # Official SpecForge behavior: a top-K miss carries no selector CE
             # ("strict"); DFlash2's standalone default ("replace") injects the
             # gold token, which trains the selector on candidates that never
@@ -164,6 +166,8 @@ class DMTP2DraftModel(MTPFirstTokenMixin, DFlash2DraftModel):
         dpace_alpha: float = 0.5,
         selector_miss_policy: str = "strict",
         t1_loss_alpha: float = 1.0,
+        dmtp_pos1_unary_weight: float = 1.0,
+        dmtp_pos1_selector_weight: float = 1.0,
         **kwargs,
     ):
         use_token_labels = (
@@ -226,6 +230,8 @@ class DMTP2DraftModel(MTPFirstTokenMixin, DFlash2DraftModel):
             loss_config=loss_config,
             gamma=gamma,
             selector_loss_alpha=selector_loss_alpha,
+            dmtp_pos1_unary_weight=dmtp_pos1_unary_weight,
+            dmtp_pos1_selector_weight=dmtp_pos1_selector_weight,
             per_position_loss_weight=per_position_loss_weight,
             dpace_alpha=dpace_alpha,
             selector_miss_policy=selector_miss_policy,

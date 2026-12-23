@@ -110,6 +110,7 @@ def block_positions_and_loss_decay(
     dpace_alpha: float,
     sample_from_anchor: bool,
     first_pred_slot: int = 1,
+    first_pred_weight: float = 1.0,
 ):
     """Build slot indices and the configured loss-decay function."""
     pos_idx = (
@@ -129,4 +130,13 @@ def block_positions_and_loss_decay(
             sample_from_anchor=sample_from_anchor,
             first_pred_slot=first_pred_slot,
         )
-    return pos_idx, decay_fn
+    if first_pred_weight == 1.0:
+        return pos_idx, decay_fn
+
+    # Scale the final weight, not the loss input to D-PACE. Otherwise the
+    # modified confidence would also change weights at subsequent slots.
+    def weighted_decay(positions: torch.Tensor, *, elementwise_loss: torch.Tensor):
+        base = decay_fn(positions, elementwise_loss=elementwise_loss)
+        return torch.where(positions == first_pred_slot, base * first_pred_weight, base)
+
+    return pos_idx, weighted_decay

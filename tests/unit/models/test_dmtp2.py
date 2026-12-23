@@ -10,6 +10,7 @@ from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.losses import eager as eager_losses
 from speculators.model import SpeculatorModel
 from speculators.models.dmtp2 import DMTP2DraftModel, DMTP2SpeculatorConfig
+from speculators.models.dmtp2.metrics import compute_metrics
 from speculators.proposals.greedy import GreedyTokenProposalConfig
 
 VERIFIER_VOCAB = 64
@@ -59,6 +60,63 @@ def _make_model() -> DMTP2DraftModel:
     torch.nn.init.normal_(model.verifier_lm_head.weight)
     torch.nn.init.ones_(model.verifier_norm.weight)
     return model
+
+
+@pytest.mark.parametrize("decay", ["fixed-exp-decay", "dpace"])
+@pytest.mark.parametrize("token_labels", [False, True])
+def test_pos1_weights_only_scale_first_continuation_gradients(decay, token_labels):
+    torch.manual_seed(47)
+    unary = torch.randn(1, 16, 5, requires_grad=True)
+    selector = torch.randn(1, 16, 2, requires_grad=True)
+    t1 = torch.randn(1, 2, 5, requires_grad=True)
+    labels = torch.zeros(1, 16, dtype=torch.long)
+    candidates = torch.tensor([0, 1]).expand(1, 16, 2).clone()
+    candidates[0, 10] = torch.tensor([1, 2])  # strict top-K miss in block 2
+    mask = torch.tensor([[0, 0, 1, 1, 1, 1, 1, 1] * 2])
+    inputs = {
+        "unary_logits": unary,
+        "targets": labels
+        if token_labels
+        else torch.nn.functional.one_hot(labels, 5).float(),
+        "training_candidate_ids": candidates,
+        "candidate_logits": selector,
+        "target_positions": labels,
+        "contains_target": candidates.eq(0).any(-1),
+        "loss_mask": mask,
+        "block_size": 8,
+        "top_k": 2,
+        "loss_config": {"ce": (eager_losses.ce_loss, 1.0)},
+        "per_position_loss_weight": decay,
+        "t1_logits": t1,
+        "t1_targets": torch.randn_like(t1),
+        "t1_mask": torch.ones(1, 2),
+    }
+    baseline, metrics = compute_metrics(**inputs)
+    unit, _ = compute_metrics(
+        **inputs, dmtp_pos1_unary_weight=1.0, dmtp_pos1_selector_weight=1.0
+    )
+    torch.testing.assert_close(baseline, unit, rtol=0, atol=0)
+    scaled, after = compute_metrics(
+        **inputs, dmtp_pos1_unary_weight=1.5, dmtp_pos1_selector_weight=2.0
+    )
+    # Reweight only the two slot-2 rows, including under confidence decay.
+    params = (unary, selector, t1)
+    expected = torch.autograd.grad(baseline, params)
+    assert expected[0][:, 2::8].abs().sum() > 0
+    assert expected[1][0, 2].abs().sum() > 0
+    assert expected[1][0, 10].abs().sum() == 0
+    expected[0][:, 2::8] *= 1.5
+    expected[1][:, 2::8] *= 2.0
+    torch.testing.assert_close(torch.autograd.grad(scaled, params), expected)
+    assert metrics["pos1_recall_at_2_sum"] == 1
+    assert metrics["pos1_recall_at_2_total"] == 2
+    assert metrics["pos1_selector_acc_on_hit_total"] == 1
+    assert metrics["pos1_selector_net_gain_sum"] == (
+        metrics["pos1_selected_acc_sum"] - metrics["position_2_acc_sum"]
+    )
+    for key in metrics:
+        if "loss" not in key:
+            torch.testing.assert_close(metrics[key], after[key])
 
 
 def test_registry_contains_dmtp2():

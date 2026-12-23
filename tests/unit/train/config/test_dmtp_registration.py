@@ -1,8 +1,10 @@
+import pytest
+
 from speculators.model import SpeculatorModel
 from speculators.models.dmtp.core import DMTPDraftModel
 from speculators.models.dmtp2.core import DMTP2DraftModel
 from speculators.train.config.resolution import _ALGORITHM_GROUP_USERS
-from speculators.train.config.schema import TrainConfig
+from speculators.train.config.schema import DMTPArgs, TrainConfig
 
 
 def test_speculator_type_dmtp_resolves_to_the_model():
@@ -29,6 +31,21 @@ def test_dmtp_joint_training_flags_resolve():
     flat = TrainConfig(speculator_type="dmtp2").flatten()
     assert flat["dmtp_train_mtp"] is None  # tri-state: keep checkpoint value
     assert flat["t1_loss_alpha"] == 1.0
+    assert flat["dmtp_pos1_unary_weight"] == flat["dmtp_pos1_selector_weight"] == 1.0
+
+
+def test_dmtp2_pos1_weights_reach_train_and_validation():
+    knobs = {"dmtp_pos1_unary_weight": 1.5, "dmtp_pos1_selector_weight": 2.0}
+    dmtp = DMTPArgs.model_validate(knobs)
+    flat = TrainConfig(speculator_type="dmtp2", dmtp=dmtp).flatten()
+    train, val = DMTP2DraftModel.get_trainer_kwargs(**flat)
+    for key, value in knobs.items():
+        assert train[key] == val[key] == value
+        for invalid in (-0.1, float("inf"), float("nan")):
+            with pytest.raises(ValueError):
+                DMTPArgs.model_validate({key: invalid})
+    with pytest.raises(ValueError, match="require --speculator-type=dmtp2"):
+        TrainConfig(speculator_type="dflash2", dmtp=dmtp)
 
 
 def test_dmtp_derived_defaults():
