@@ -14,6 +14,15 @@
 # post-norm + SiLU run, keep the same DFlash2 source and set
 # MTP_INPUT_MODE=vllm MTP_PREFIX_ACTIVATION=silu with a fresh RUN_DIR.
 # legacy uses pre-norm at i, vllm uses post-norm at i+1. none means linear.
+# To ablate only the hidden residual, reuse the same residual REFERENCE and
+# SOURCE, seed, data, MTP_INPUT_MODE, loss and training schedule in both runs:
+# DMTP_TOKEN_ONLY=0 RUN_DIR=/data/residual bash examples/train/dmtp_residual.sh warmstart "$SOURCE"
+# DMTP_TOKEN_ONLY=1 RUN_DIR=/data/token_only bash examples/train/dmtp_residual.sh warmstart "$SOURCE"
+# The same switch works with scratch. It passes --token-only to converter init.
+# The checkpoint controls export. Token Only trains with ground-truth T1 and
+# omits the adapter. It still needs a verifier with native MTP at inference.
+# Use an engine that registers DFlash2T1TokenOnlyDraftModel. A serving-only
+# bypass of a residual checkpoint measures sensitivity without retraining.
 # To emphasize the first continuation after T1 (block slot 2), try
 # LOSS_FN=nla DMTP_POS1_UNARY_WEIGHT=1.5 DMTP_POS1_SELECTOR_WEIGHT=2.0.
 # Both multipliers default to 1.0. Compare pos1_selected_acc and
@@ -46,6 +55,12 @@ case "${1:-}" in
 esac
 if [[ -n ${MTP_INPUT_MODE:-} ]]; then init_args+=(--mtp-input-mode "$MTP_INPUT_MODE"); fi
 if [[ -n ${MTP_PREFIX_ACTIVATION:-} ]]; then init_args+=(--mtp-prefix-activation "$MTP_PREFIX_ACTIVATION"); fi
+# Token Only keeps T1 and its selector predecessor but removes the adapter.
+case "${DMTP_TOKEN_ONLY:-0}" in
+    0) ;;
+    1) init_args+=(--token-only) ;;
+    *) echo "DMTP_TOKEN_ONLY must be 0 or 1" >&2; exit 2 ;;
+esac
 mkdir -p "$(dirname "$run")"
 mkdir "$run"
 run=$(cd "$run" && pwd)

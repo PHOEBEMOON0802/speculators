@@ -1,4 +1,4 @@
-"""Initialize a dense T1-residual DMTP draft or export its trained weights."""
+"""Initialize or export a dense Residual or Token Only DMTP draft."""
 
 import argparse
 import json
@@ -32,6 +32,7 @@ _VERIFIER_KEYS = {
     "verifier_norm.weight",
 }
 _LINEAR_BLOCK_SIZE = 8
+_KNOWN_PREFIX_TOKENS = 2
 _DFLASH2_FIELDS = (
     "conv_kernel_size",
     "conv_group_size",
@@ -40,26 +41,28 @@ _DFLASH2_FIELDS = (
 )
 
 
-def _draft_fields(reference: dict) -> dict:
+def _t1_layout(reference: dict, block: int) -> tuple[bool, bool, str]:
     dc = reference["dflash_config"]
-    block = reference["block_size"]
-    layer_ids = dc["target_layer_ids"]
-    # The final verifier state is appended separately by the extraction server.
-    if (
-        not layer_ids
-        or layer_ids != sorted(set(layer_ids))
-        or not (0 <= layer_ids[0] <= layer_ids[-1] < reference["num_target_layers"] - 1)
-    ):
-        raise ValueError(
-            "Auxiliary layers must be distinct, increasing and before the final layer"
-        )
-    if not 0 <= dc["mask_token_id"] < reference["vocab_size"]:
-        raise ValueError("mask_token_id must index the verifier embedding")
+    token_only = reference["architectures"] == ["DFlash2T1TokenOnlyDraftModel"]
+    if dc.get("dmtp_token_only", False) is not token_only:
+        raise ValueError("DMTP Token Only flag and architecture disagree")
     linear = reference["architectures"] == ["DFlash2T1LowRankResidualDraftModel"]
     mode = dc.get("mtp_input_mode", "vllm" if linear else "legacy")
     if mode not in ("legacy", "vllm"):
         raise ValueError(f"Invalid mtp_input_mode: {mode}")
-    if linear:
+    if token_only:
+        if (
+            dc.get("mtp_prefix_injection") != "token_only"
+            or dc.get("mtp_t1_residual") is not False
+            or dc.get("mtp_hidden_only") is not False
+            or dc.get("mtp_t1_fusion") is not False
+            or dc.get("known_prefix_tokens") != _KNOWN_PREFIX_TOKENS
+            or dc.get("mtp_t1_input_slot") != 1
+            or "mtp_input_mode" not in dc
+            or "mtp_prefix_rank" in dc
+        ):
+            raise ValueError("Invalid Token Only T1 layout")
+    elif linear:
         # iter3634 omits conv_base_kernel_identity_folded. Its base kernel
         # already includes the identity tap, like the public DFlash2 source.
         if (
@@ -83,14 +86,32 @@ def _draft_fields(reference: dict) -> dict:
         or dc.get("mtp_prefix_activation", "silu") != "silu"
     ):
         raise ValueError("Unsupported DMTP T1 residual architecture or activation")
+    return token_only, linear, mode
+
+
+def _draft_fields(reference: dict) -> dict:
+    dc = reference["dflash_config"]
+    block = reference["block_size"]
+    layer_ids = dc["target_layer_ids"]
+    # The final verifier state is appended separately by the extraction server.
+    if (
+        not layer_ids
+        or layer_ids != sorted(set(layer_ids))
+        or not (0 <= layer_ids[0] <= layer_ids[-1] < reference["num_target_layers"] - 1)
+    ):
+        raise ValueError(
+            "Auxiliary layers must be distinct, increasing and before the final layer"
+        )
+    if not 0 <= dc["mask_token_id"] < reference["vocab_size"]:
+        raise ValueError("mask_token_id must index the verifier embedding")
+    token_only, linear, mode = _t1_layout(reference, block)
     if (
         reference["model_type"] != "qwen3"
         or dc["block_size"] != block
         or dc["input_layout"] != ["A", "T1"] + ["MASK"] * (block - 2)
-        or not dc["mtp_hidden_only"]
-        or not dc["mtp_t1_residual"]
+        or (not token_only and not (dc["mtp_hidden_only"] and dc["mtp_t1_residual"]))
         or not reference["hidden_norm_zero_centered_gamma"]
-        or dc["mtp_prefix_eps"] != reference["rms_norm_eps"]
+        or (not token_only and dc["mtp_prefix_eps"] != reference["rms_norm_eps"])
         or dc.get("legacy_double_mlp_norm")
         or dc["draft_layer_context_windows"]
         != [dc["swa_window_size"]] * reference["num_hidden_layers"]
@@ -119,7 +140,8 @@ def _draft_fields(reference: dict) -> dict:
         block_size=block,
         mask_token_id=dc["mask_token_id"],
         aux_hidden_state_layer_ids=[i + 1 for i in layer_ids],
-        mtp_prefix_rank=dc["mtp_prefix_rank"],
+        dmtp_token_only=token_only,
+        mtp_prefix_rank=None if token_only else dc["mtp_prefix_rank"],
         mtp_prefix_activation="none" if linear else "silu",
         mtp_input_mode=mode,
         draft_context_window=dc["swa_window_size"],
@@ -131,10 +153,40 @@ def _with_t1_options(
     reference: dict,
     mtp_input_mode: str | None,
     mtp_prefix_activation: str | None,
+    token_only: bool = False,
 ) -> dict:
     """Keep the input convention of the source template across activation changes."""
     fields = _draft_fields(reference)
     mode = fields["mtp_input_mode"] if mtp_input_mode is None else mtp_input_mode
+    if token_only or fields["dmtp_token_only"]:
+        dc = dict(reference["dflash_config"])
+        for key in (
+            "mtp_prefix_rank",
+            "mtp_prefix_eps",
+            "mtp_prefix_activation",
+            "mtp_t1_residual_type",
+            "mtp_injection_mode",
+            "mtp_prefix_output_zero_initialized",
+            "mtp_hidden_index_relative_to_T1",
+        ):
+            dc.pop(key, None)
+        dc.update(
+            dmtp_token_only=True,
+            mtp_input_mode=mode,
+            mtp_prefix_injection="token_only",
+            mtp_t1_residual=False,
+            mtp_t1_fusion=False,
+            mtp_hidden_only=False,
+            inference_requires_t1_residual_adapter=False,
+            conv_base_kernel_identity_folded=True,
+            known_prefix_tokens=_KNOWN_PREFIX_TOKENS,
+            mtp_t1_input_slot=1,
+            mtp_proposal_token_count=1,
+            dflash_proposal_token_count=fields["block_size"] - 2,
+        )
+        return dict(
+            reference, architectures=["DFlash2T1TokenOnlyDraftModel"], dflash_config=dc
+        )
     activation = (
         fields["mtp_prefix_activation"]
         if mtp_prefix_activation is None
@@ -355,7 +407,7 @@ def transfer_source(model, source: dict, weights: dict, *, allow_partial: bool) 
     )
     logger.info(
         "Transferred %d tensors (%d parameters). Narrowed MLP tensors %s. "
-        "Skipped %s. Fresh draft tensors %s (plus T1 adapter).",
+        "Skipped %s. Fresh draft tensors %s (excluding any T1 adapter).",
         len(transferred),
         sum(t.numel() for t in transferred.values()),
         sorted(narrowed),
@@ -374,9 +426,13 @@ def initialize(
     *,
     mtp_input_mode: str | None = None,
     mtp_prefix_activation: str | None = None,
+    token_only: bool = False,
 ) -> None:
     ref = _with_t1_options(
-        load_checkpoint_config(reference), mtp_input_mode, mtp_prefix_activation
+        load_checkpoint_config(reference),
+        mtp_input_mode,
+        mtp_prefix_activation,
+        token_only,
     )
     fields = _draft_fields(ref)
     mtp = get_verifier_config(verifier)
@@ -451,7 +507,9 @@ def export(reference: Path, checkpoint: Path, output: Path) -> None:
     template = load_checkpoint_config(reference)
     cfg = DMTP2SpeculatorConfig.from_pretrained(checkpoint)
     # The checkpoint owns T1 semantics. All other geometry still has to match.
-    ref = _with_t1_options(template, cfg.mtp_input_mode, cfg.mtp_prefix_activation)
+    ref = _with_t1_options(
+        template, cfg.mtp_input_mode, cfg.mtp_prefix_activation, cfg.dmtp_token_only
+    )
     fields = _draft_fields(ref)
     expected_decoder = fields.pop("transformer_layer_config")
     for key in (
@@ -495,6 +553,11 @@ def export(reference: Path, checkpoint: Path, output: Path) -> None:
         if key not in _VERIFIER_KEYS and not key.startswith("mtp_layers.")
     }
     expected = _expected_export_shapes(reference, cfg)
+    if cfg.dmtp_token_only:
+        # A full residual reference has two extra tensors. Keep strict shape
+        # and key checks for the entire trunk and reject stale adapter tensors.
+        for projection in ("down", "up"):
+            expected.pop(f"mtp_prefix_conditioner.{projection}.weight", None)
     if weights.keys() != expected.keys():
         raise ValueError(
             f"Draft tensor key mismatch: {sorted(weights.keys() ^ expected.keys())}"
@@ -537,6 +600,11 @@ def main() -> None:
         help="Keep compatible tensors when source geometry differs",
     )
     init.add_argument("--seed", type=int, default=42)
+    init.add_argument(
+        "--token-only",
+        action="store_true",
+        help="Keep teacher-forced T1 without injecting its native MTP hidden state.",
+    )
     init.add_argument(
         "--mtp-input-mode",
         choices=("legacy", "vllm"),
@@ -585,6 +653,7 @@ def main() -> None:
                 args.seed,
                 mtp_input_mode=args.mtp_input_mode,
                 mtp_prefix_activation=args.mtp_prefix_activation,
+                token_only=args.token_only,
             )
         else:
             export(args.reference, args.checkpoint, staging)

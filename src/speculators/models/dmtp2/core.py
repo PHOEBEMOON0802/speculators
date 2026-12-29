@@ -40,6 +40,8 @@ class DMTP2DraftModel(MTPFirstTokenMixin, DFlash2DraftModel):
 
     def __init__(self, config: DMTP2SpeculatorConfig) -> None:
         self._validate_dmtp_config(config)
+        if config.dmtp_token_only and config.train_mtp:
+            raise ValueError("DMTP Token Only requires frozen MTP")
         super().__init__(config=config)
         if config.draft_context_window is not None:
             # Honor the exported per-query window even for drafts whose
@@ -49,7 +51,7 @@ class DMTP2DraftModel(MTPFirstTokenMixin, DFlash2DraftModel):
             self.uses_sliding_window_attn = True
             self.uses_full_attn = False
             self.config.sliding_window_non_causal = True
-        if config.mtp_prefix_rank is not None:
+        if config.dmtp_token_only or config.mtp_prefix_rank is not None:
             decoder = config.transformer_layer_config
             # Only the context projection uses zero-centered gamma in this export.
             if getattr(decoder, "hidden_norm_zero_centered_gamma", False):
@@ -89,6 +91,8 @@ class DMTP2DraftModel(MTPFirstTokenMixin, DFlash2DraftModel):
         return super()._native_mtp_inputs(hidden, rotary_positions)
 
     def _make_t1_fusion(self, config):
+        if config.dmtp_token_only:
+            return torch.nn.Identity()
         if config.mtp_prefix_rank is None:
             return super()._make_t1_fusion(config)
         decoder = config.transformer_layer_config
@@ -171,7 +175,7 @@ class DMTP2DraftModel(MTPFirstTokenMixin, DFlash2DraftModel):
         **kwargs,
     ):
         use_token_labels = (
-            self.config.mtp_prefix_rank is not None
+            (self.config.dmtp_token_only or self.config.mtp_prefix_rank is not None)
             and not self.config.train_mtp
             and loss_config is not None
             and set(loss_config) == {"ce"}

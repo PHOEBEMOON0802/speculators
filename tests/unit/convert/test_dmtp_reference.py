@@ -1,4 +1,5 @@
 import json
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -14,7 +15,7 @@ from speculators.convert.dmtp.reference import (
     initialize,
     transfer_source,
 )
-from speculators.losses.eager import ce_loss
+from speculators.losses.eager import ce_loss, neg_log_acceptance_loss
 from speculators.models.dflash.model_definitions import apply_rotary_pos_emb
 from speculators.models.dflash.utils import select_anchors
 from speculators.models.dmtp2 import DMTP2DraftModel, DMTP2SpeculatorConfig
@@ -346,6 +347,80 @@ def test_adapt_to_different_verifier(tmp_path, reference_and_verifier, kind):
         save_file(weights, init / "model.safetensors")
         with pytest.raises(ValueError, match="Draft tensor key mismatch"):
             export(recipe, init, out)
+
+
+@pytest.mark.parametrize("warmstart", [False, True])
+def test_token_only_train_export(tmp_path, reference_and_verifier, warmstart):
+    ref, verifier = reference_and_verifier
+    source = None
+    if warmstart:
+        draft = _make_dflash2()
+        draft.config.aux_hidden_state_layer_ids = [1, 2]
+        source = str(tmp_path / "source")
+        draft.save_pretrained(source)
+        # Exercise both full-weight references and config-only recipes.
+        (ref / "model.safetensors").unlink()
+    checkpoint = tmp_path / "init"
+    initialize(
+        ref,
+        str(verifier),
+        checkpoint,
+        source,
+        False,
+        7,
+        mtp_input_mode="vllm" if warmstart else "legacy",
+        token_only=True,
+    )
+    cfg = DMTP2SpeculatorConfig.from_pretrained(checkpoint)
+    cfg.transformer_layer_config._attn_implementation = "eager"
+    model = DMTP2DraftModel.from_pretrained(checkpoint, config=cfg).float().train()
+    assert isinstance(cfg, DMTP2SpeculatorConfig)
+    assert cfg.dmtp_token_only
+    assert isinstance(model.fusion, torch.nn.Identity)
+    assert cfg.dual_anchor_contract()["mtp_prefix_injection"] == "token_only"
+    assert model.backbone.rotary_emb.inv_freq.numel() == 2
+    ids = torch.randint(0, 64, (1, 32))
+    positions = torch.arange(32)[None]
+    hidden = torch.randn(1, 32, 16)
+    with patch.object(model, "_compute_mtp_hidden", side_effect=AssertionError):
+        mask = torch.zeros((1, 2 * cfg.block_size), dtype=torch.long)
+        anchors = torch.tensor([2, 12])
+        inputs = model._build_noise_embedding(mask, ids, anchors, hidden, positions)
+        mask[:, 1 :: cfg.block_size] = ids[:, anchors + 1]
+        torch.testing.assert_close(inputs, model.embed_tokens(mask))
+        _, loss, _ = model(
+            torch.randn(1, 32, 32),
+            ids,
+            torch.ones(1, 32),
+            hidden,
+            torch.zeros_like(ids),
+            max_anchors=3,
+            loss_config={"nla": (neg_log_acceptance_loss, 1.0)}
+            if warmstart
+            else {"ce": (ce_loss, 1.0)},
+        )
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert model.backbone.fc.weight.grad.abs().sum() > 0
+    assert all(p.grad is None for p in model.mtp_layers.parameters())
+    torch.optim.AdamW(model.parameters(), lr=1e-3).step()
+    trained, output = tmp_path / "trained", tmp_path / "draft"
+    model.save_pretrained(trained)
+    output.mkdir()
+    export(ref, trained, output)
+    saved = load_file(output / "model.safetensors")
+    assert "hidden_norm.weight" in saved
+    assert not any(k.startswith(("mtp", "fusion.")) for k in saved)
+    exported = json.loads((output / "config.json").read_text())
+    assert exported["architectures"] == ["DFlash2T1TokenOnlyDraftModel"]
+    assert _draft_fields(exported)["dmtp_token_only"]
+    dc = exported["dflash_config"]
+    assert dc["mtp_input_mode"] == cfg.mtp_input_mode
+    assert not dc["mtp_t1_residual"]
+    assert "mtp_prefix_rank" not in dc
+    cfg.train_mtp = True
+    with pytest.raises(ValueError, match="frozen MTP"):
+        DMTP2DraftModel(cfg)
 
 
 def test_sharded_reference_schema(tmp_path, reference_and_verifier):

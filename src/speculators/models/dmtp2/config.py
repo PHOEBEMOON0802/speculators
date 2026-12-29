@@ -21,6 +21,7 @@ class DMTP2SpeculatorConfig(DMTPSpeculatorConfig, DFlash2SpeculatorConfig):
     """
 
     speculators_model_type: Literal["dmtp2"] = "dmtp2"  # type: ignore[assignment]
+    dmtp_token_only: bool = False
     mtp_prefix_rank: int | None = Field(
         default=None,
         ge=1,
@@ -49,7 +50,18 @@ class DMTP2SpeculatorConfig(DMTPSpeculatorConfig, DFlash2SpeculatorConfig):
     def dual_anchor_contract(self) -> dict[str, Any]:
         """D-MTP contract plus the DFlash2 selector the engine must sample from."""
         contract = super().dual_anchor_contract()
-        if self.mtp_prefix_rank is not None:
+        if self.dmtp_token_only:
+            contract.pop("mtp_hidden_index_relative_to_T1")
+            contract.update(
+                dmtp_token_only=True,
+                mtp_prefix_injection="token_only",
+                mtp_t1_fusion=False,
+                mtp_input_mode=self.mtp_input_mode,
+                mtp_proposal_token_count=1,
+                dflash_proposal_token_count=self.block_size - 2,
+                inference_requires_t1_residual_adapter=False,
+            )
+        elif self.mtp_prefix_rank is not None:
             contract.update(
                 mtp_prefix_injection="add_to_t1_input_embedding",
                 mtp_t1_fusion=False,

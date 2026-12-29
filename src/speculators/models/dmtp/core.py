@@ -214,6 +214,10 @@ class MTPFirstTokenMixin:
         mask_token_ids = mask_token_ids.clone()
         mask_token_ids[:, 1 :: self.block_size] = input_ids[:, t1_positions]
         noise_embedding = self.embed_tokens(mask_token_ids)
+        if isinstance(self.fusion, nn.Identity):
+            # Token Only already has teacher-forced T1. Unlike serving, this
+            # path needs neither a native MTP proposal nor its hidden state.
+            return noise_embedding
         mtp_hidden = self._compute_mtp_hidden(
             input_ids, verifier_last_hidden_states, position_ids, anchor_positions
         )
